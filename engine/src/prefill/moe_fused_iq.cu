@@ -3306,7 +3306,8 @@ bool d_covered_on(int t, const DevInfo& d) {
 // (TUNE-0216: and the K-quant / Q8_0 families dev_info set up on Turing: Q4_K / Q5_K with Q5_1 or Q8_0, Q6_K / Q8_0 gate/up with Q8_0, an i-quant gate/up with Q8_0)
 bool t75_pair_ok(const DevInfo& d, int gu_type, int d_type) {
     if (gu_type == T_Q2_0) return d_type == T_Q2_0;
-    if (gu_type == T_Q4_K || gu_type == T_Q5_K) return d.kq && (d_type == T_Q5_1 || (d_type == T_Q8_0 && d.kq8));
+    if (gu_type == T_Q4_K || gu_type == T_Q5_K) return d.kq && (d_type == T_Q5_1 || (d_type == T_Q8_0 && d.kq8) ||
+                                                                   ((d_type == T_Q5_K || d_type == T_Q6_K) && d.kqd));
     if (gu_type == T_Q6_K) return d.q6k && d_type == T_Q8_0;
     if (gu_type == T_Q8_0) return d.q8gu && d_type == T_Q8_0;
     if (t75_bit(gu_type, true) == 0 || (d.t75_set & t75_bit(gu_type, true)) == 0) return false;
