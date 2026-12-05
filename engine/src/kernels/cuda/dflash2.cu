@@ -567,23 +567,44 @@ static bool df2_attn_wmma_enabled() {
 }
 #endif  // __HIP_PLATFORM_AMD__
 
-// Clean-room MIT sm_80+ BF16 Tensor Core DFlash2 attention (Ampere RTX 3090 + Blackwell RTX 5090).
-// Uses PTX mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 for both S = Q * K^T (all 128 threads active)
-// and O = O * corr + P * V, keeping exact FP32 online softmax and full FP32 dynamic range via BF16 operands.
-#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+// Clean-room MIT Tensor Core DFlash2 attention.
+// sm_80+: PTX m16n8k16.f32.bf16.bf16.f32.
+// sm_75 (Turing): no BF16 MMA, but FP16 m16n8k8 with the SAME A/B/C register mapping; the k=16
+//   step is two k=8 steps (a0/a1 with b0, then a2/a3 with b1), accumulating into the same C regs.
+//   BF16's wide exponent is replaced by FP16; Q/K are rsqrt(HD)-scaled so they stay in FP16 range.
+//   The two-step sum rounds twice (not bit-identical to sm80), but the arithmetic is otherwise exact.
+#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750)
 #define STRATA_DF2_TC_SM80 1
+#define STRATA_DF2_TC_SM75 (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
 #else
 #define STRATA_DF2_TC_SM80 0
+#define STRATA_DF2_TC_SM75 0
+#endif
+// The INT8 m16n8k32 GEMM is Ampere-only (sm75 has only m8n8k32). Keep it sm80+.
+#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+#define STRATA_DF2_GEMM_TC_SM80 1
+#else
+#define STRATA_DF2_GEMM_TC_SM80 0
 #endif
 
 #if STRATA_DF2_TC_SM80
 __device__ __forceinline__ void df2_mma_bf16_m16n8k16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                       uint32_t b0, uint32_t b1) {
+#if STRATA_DF2_TC_SM75
+    // sm75: two m16n8k8.f16 steps, same fragment layout as m16n8k16.
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a2), "r"(a3), "r"(b1));
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 #endif
 
@@ -626,7 +647,11 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     }
 
     auto f2bf16x2 = [](float a, float b) -> uint32_t {
+#if STRATA_DF2_TC_SM75
+        const __half2 h = __floats2half2_rn(a, b);   // sm75: FP16 operands for m16n8k8
+#else
         const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+#endif
         uint32_t u;
         memcpy(&u, &h, 4);
         return u;
@@ -672,10 +697,17 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
             const int d0 = d4 * 4;
+#if STRATA_DF2_TC_SM75
+            const __half b0 = __float2half_rn(reg[u].x);   // sm75: FP16 V for m16n8k8
+            const __half b1 = __float2half_rn(reg[u].y);
+            const __half b2 = __float2half_rn(reg[u].z);
+            const __half b3 = __float2half_rn(reg[u].w);
+#else
             const __nv_bfloat16 b0 = __float2bfloat16_rn(reg[u].x);
             const __nv_bfloat16 b1 = __float2bfloat16_rn(reg[u].y);
             const __nv_bfloat16 b2 = __float2bfloat16_rn(reg[u].z);
             const __nv_bfloat16 b3 = __float2bfloat16_rn(reg[u].w);
+#endif
             uint16_t u0, u1, u2, u3;
             memcpy(&u0, &b0, 2); memcpy(&u1, &b1, 2); memcpy(&u2, &b2, 2); memcpy(&u3, &b3, 2);
             kv_s.VT[(d0 + 0) * VS16 + t] = u0;
@@ -1060,7 +1092,7 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, co
 // each 128-thread CTA owns 16 output rows (two 8-row tiled groups), stages the 512-K activation step in smem (4.5 KB),
 // and splits the 16 K-blocks across 4 warps with 16-byte coalesced uint4 loads on Q4_0 weights (exact signed q - 8,
 // zero xsum overhead, zero weight smem, zero spills).
-#if STRATA_DF2_TC_SM80
+#if STRATA_DF2_GEMM_TC_SM80
 __device__ __forceinline__ void df2_mma_s8_m16n8k32(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                     uint32_t b0, uint32_t b1) {
     asm volatile(
@@ -1079,7 +1111,7 @@ __device__ __forceinline__ uint32_t df2_u4x4_to_s8x4(uint32_t q) {
 template <bool Q4>
 __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
                                                       const float* __restrict__ xd, int n_in, int ncols) {
-#if STRATA_DF2_TC_SM80
+#if STRATA_DF2_GEMM_TC_SM80
     __shared__ alignas(16) int8_t s_xq[8][512];   // 4,096 B
     __shared__ float s_xd[8][16];                 //   512 B
     __shared__ float s_out[4][16][8];             // 2,048 B (total 6,656 B -> max occupancy)
@@ -1188,7 +1220,7 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
 template <bool Q4>
 __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
                                                             const float* __restrict__ xd, int n_in, int ncols) {
-#if STRATA_DF2_TC_SM80
+#if STRATA_DF2_GEMM_TC_SM80
     __shared__ alignas(16) int8_t s_xq[64][128];  // 8,192 B (64 cols x 4 blocks of 32)
     __shared__ float s_xd[64][4];                 // 1,024 B
     __shared__ float s_out[4][16][8];             // 2,048 B (total 11.2 KB)
@@ -1727,6 +1759,11 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
+        }
+        // sm75: FP16 m16n8k8 (two-step) attention path; opt-out via STRATA_DF2_ATTN_TC_SM75=0.
+        if (major == 7) {
+            const char* e = std::getenv("STRATA_DF2_ATTN_TC_SM75");
+            return e == nullptr || e[0] != '0';
         }
         return major >= 8;
     }();
