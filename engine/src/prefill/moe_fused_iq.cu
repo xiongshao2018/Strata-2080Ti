@@ -2974,6 +2974,13 @@ const DevInfo& dev_info() {
                         d.kqd = true;
                         d.occ_kq5k = o5k;
                         d.occ_kq6k = o6k;
+                        // #7992 for sm75: FP16 down output into moe_combine16 (WW=2 only, DM16=true)
+                        int o5k16 = 1 << 20, o6k16 = 1 << 20;
+                        if (setup_ww<T_Q5_K, false, 2, THREADS, false, true>(o5k16) && setup_ww<T_Q6_K, false, 2, THREADS, false, true>(o6k16)) {
+                            d.kqd16 = true;
+                            d.occ_kq5k16 = o5k16;
+                            d.occ_kq6k16 = o6k16;
+                        }
                     }
                 }
             }
