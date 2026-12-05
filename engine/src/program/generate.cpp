@@ -71,6 +71,7 @@
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_autonomous_policy.hpp"
+#include "strata/core/stage_pool.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/q4_opt.hpp"
@@ -8502,6 +8503,36 @@ int main(int argc, char** argv) {
                          pm_drafts > 1 ? "s" : "");
         }
     }
+    // #4002: parallelize per-stage conversation copies (capture, parked restore, slot copies).
+    const bool stage_copy_parallel = [] {
+        const char* v = std::getenv("STRATA_STAGE_COPY_PARALLEL");
+        if (v == nullptr || v[0] == '\0' || v[0] == '0') return false;
+        for (const char* name : {"STRATA_PARK_ASYNC", "STRATA_CKPT_ASYNC"}) {
+            const char* async = std::getenv(name);
+            if (async != nullptr && async[0] == '1') {
+                std::fprintf(stderr, "strata generate: STRATA_STAGE_COPY_PARALLEL is off: %s uses shared async staging; stage copies remain serial\n", name);
+                return false;
+            }
+        }
+        return true;
+    }();
+    std::unique_ptr<strata::core::StagePool> stage_pool;
+    if (stage_copy_parallel && !stages.empty())
+        stage_pool = std::make_unique<strata::core::StagePool>(1 + stages.size());
+    const bool stage_copy_trace = [] {
+        const char* v = std::getenv("STRATA_STAGE_COPY_TRACE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    auto stage_pool_run = [&](const std::vector<std::function<bool(std::string&)>>& bodies,
+                              std::string& error, const char* operation) {
+        std::vector<double> timings;
+        const bool ok = stage_pool->run(bodies, error, stage_copy_trace ? &timings : nullptr);
+        if (stage_copy_trace)
+            for (size_t k = 0; k < timings.size(); ++k)
+                std::fprintf(stderr, "strata stage copy: %s stage %zu in %.1f ms\n", operation, k, timings[k]);
+        return ok;
+    };
+
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
     strata::core::MtpDrafter mtp;
@@ -14954,46 +14985,73 @@ int main(int argc, char** argv) {
                                  (long long) o.conversation_cache_min_free_mib);
                 strata::core::SavedConversation image;
                 size_t reused_bytes = 0;
-                // STRATA_CKPT_POOL: the running state and the checkpoint copies go into dropped checkpoints' vectors
-                // (the ones this request drops refill the pool right after); what is left goes back
-                std::vector<ConvCheckpoint> storage;
-                if (ckpt_pool.on() && n_st == 0)
-                    for (size_t k = 0; k <= view.checkpoints.size(); ++k) {
-                        ConvCheckpoint c = ckpt_pool.take();
-                        if (c.gdn.empty()) break;
-                        ++ck_from_pool;
-                        storage.push_back(std::move(c));
-                    }
-                std::vector<ConvCheckpoint> moved;   // STRATA_PARK_ASYNC: the ones this request drops (view: the rest)
-                if (park_drops && n_st == 0 && src.with_reuse) {   // (the main session's checkpoints only, not an idle slot's)
-                    size_t w = 0;
-                    for (size_t i = 0; i < checks.size(); ++i) {
-                        if (park_drops(static_cast<const ConvCheckpoint&>(checks[i]))) { moved.push_back(std::move(checks[i])); continue; }
-                        if (w != i) checks[w] = std::move(checks[i]);
-                        ++w;
-                    }
-                    checks.erase(checks.begin() + (std::ptrdiff_t) w, checks.end());
-                }
-                const bool saved = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
-                        std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
-                        moved.empty() ? nullptr : &moved);
-                for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
-                if (!saved) return false;
-                pool_topup();   // what the park took (and what moved out) is allocated again, in the background
-                for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
-                    auto& st = stages[k];
-                    const strata::core::OnDevice on(st->dev);
-                    if (cudaDeviceSynchronize() != cudaSuccess) { err = "stage sync failed"; return false; }
+                if (stage_pool) {
+                    std::vector<strata::core::SavedConversation> parts(n_st);
+                    std::vector<size_t> stage_reused(n_st + 1, 0);
+                    std::vector<std::function<bool(std::string&)>> bodies(n_st + 1);
+                    bodies[0] = [&](std::string& e) {
+                        const strata::core::OnDevice on(0);
+                        return strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, e,
+                                std::move(reuse), &stage_reused[0], nullptr, nullptr);
+                    };
+                    for (size_t k = 0; k < n_st; ++k)
+                        bodies[k + 1] = [&, k](std::string& e) {
+                            auto& st = stages[k];
+                            const strata::core::OnDevice on(st->dev);
+                            if (cudaDeviceSynchronize() != cudaSuccess) { e = "stage sync failed"; return false; }
 #ifdef STRATA_WITH_LOOP
-                    const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.loop_key};
+                            const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.loop_key};
 #else
-                    const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
+                            const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
 #endif
-                    strata::core::SavedConversation part;
-                    if (!strata::core::conversation_snapshot_save(part, view_k, *src.stage_sessions[k], g, draft_of(k), err,
-                            std::move(stage_reuse[k]), &reused_bytes))
-                        return false;
-                    image.stage_images.push_back(std::move(part));
+                            return strata::core::conversation_snapshot_save(parts[k], view_k, *src.stage_sessions[k], g,
+                                    draft_of(k), e, std::move(stage_reuse[k]), &stage_reused[k + 1]);
+                        };
+                    if (!stage_pool_run(bodies, err, "capture")) return false;
+                    for (size_t k = 0; k <= n_st; ++k) reused_bytes += stage_reused[k];
+                    for (auto& part : parts) image.stage_images.push_back(std::move(part));
+                } else {
+                    // STRATA_CKPT_POOL: the running state and the checkpoint copies go into dropped checkpoints' vectors
+                    // (the ones this request drops refill the pool right after); what is left goes back
+                    std::vector<ConvCheckpoint> storage;
+                    if (ckpt_pool.on() && n_st == 0)
+                        for (size_t k = 0; k <= view.checkpoints.size(); ++k) {
+                            ConvCheckpoint c = ckpt_pool.take();
+                            if (c.gdn.empty()) break;
+                            ++ck_from_pool;
+                            storage.push_back(std::move(c));
+                        }
+                    std::vector<ConvCheckpoint> moved;   // STRATA_PARK_ASYNC: the ones this request drops (view: the rest)
+                    if (park_drops && n_st == 0 && src.with_reuse) {   // (the main session's checkpoints only, not an idle slot's)
+                        size_t w = 0;
+                        for (size_t i = 0; i < checks.size(); ++i) {
+                            if (park_drops(static_cast<const ConvCheckpoint&>(checks[i]))) { moved.push_back(std::move(checks[i])); continue; }
+                            if (w != i) checks[w] = std::move(checks[i]);
+                            ++w;
+                        }
+                        checks.erase(checks.begin() + (std::ptrdiff_t) w, checks.end());
+                    }
+                    const bool saved = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
+                            std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
+                            moved.empty() ? nullptr : &moved);
+                    for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
+                    if (!saved) return false;
+                    pool_topup();   // what the park took (and what moved out) is allocated again, in the background
+                    for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
+                        auto& st = stages[k];
+                        const strata::core::OnDevice on(st->dev);
+                        if (cudaDeviceSynchronize() != cudaSuccess) { err = "stage sync failed"; return false; }
+#ifdef STRATA_WITH_LOOP
+                        const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.loop_key};
+#else
+                        const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
+#endif
+                        strata::core::SavedConversation part;
+                        if (!strata::core::conversation_snapshot_save(part, view_k, *src.stage_sessions[k], g, draft_of(k), err,
+                                std::move(stage_reuse[k]), &reused_bytes))
+                            return false;
+                        image.stage_images.push_back(std::move(part));
+                    }
                 }
                 auto mem_after = strata::core::sample_host_memory();
                 // (the park pools' idle memory is the first RAM to go back here too: a park the check refuses with the pools held would pass without them)
