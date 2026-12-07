@@ -3,8 +3,12 @@
 本文件是 **2×RTX 2080 Ti NVLink** 上 Strata q4_lite 引擎的权威基线记录。
 任何升级/回退/排障都以本文为准；每次变更在文末「变更日志」追加一条。
 
-> 分支：`merged-1205-sm75`　HEAD：`f7808989a`
+> 分支：`merged-1205-sm75`　HEAD：`68f7409a8`
 > 本文件随代码提交，重建源码时自动恢复。
+
+> **当前生产状态（2026-12-08 02:14 起）**：**全局 `--draft dflash2`**（过夜试验）。
+> 代码任务 ~197 tok/s（vs MTP 132）；通用短文本 ~116；32K/96K 长上下文 decode 退化到 ~62/58（vs MTP 79/24）。
+> 二进制与 MTP 模式**完全相同**，只改了 config 的 draft 参数。回退见 §10.3。
 
 ---
 
@@ -283,6 +287,26 @@ systemctl --user start strata
 
 其他历史二进制：`~/backups/strata/strata.bin.before-*`、`~/backups/strata/strata-q4lite-pre-*/`
 
+### 10.3 草稿模式回退（DF2 ↔ MTP，只改 config，不动二进制）
+
+生产 config：`~/.local/share/strata/install/strata-qwen4-abliterated-4x256k.json`
+
+```bash
+# 从全局 DF2 回退到 MTP（推荐过夜试验后恢复）
+cp ~/backups/strata/config.before-df2global-20261208-021416.json \
+   ~/.local/share/strata/install/strata-qwen4-abliterated-4x256k.json
+systemctl --user restart strata
+# 验证: /metrics 的 engine.drafting 应为 "mtp"
+```
+
+反向切到 DF2：备份现有 config → 删除 `args` 中的 `--batch-mtp`/`--coupled-draft`
+→ 追加 `--draft dflash2 --draft-model ~/strata-models/dflash2/qwen4-dflash2-q8_0.pack
+--draft-tap block-input --draft-fallback none --spec 6 --draft-conf 0.35 --spec-min-p 0.6`
+→ 顶层加 `"split_engine_note": "DFlash2 global"`（绕过 `drafting.apply` 的 Flash-Next 门控）
+→ `systemctl --user restart strata`。
+
+> 关键：**必须加 `split_engine_note`**，否则 server.py 会把 `--draft dflash2` 剥掉并回退 MTP。
+
 ### 10.2 源码回退
 
 ```bash
@@ -327,3 +351,4 @@ git switch merged-1205-sm75                # 返回生产
 | 2026-12-08 01:20 | A/B：pick 版 vs 基线 | 2K 125.3 / 32K 4393 / 96K 4836，持平无退化 |
 | 2026-12-08 01:24 | 试 `--lookup-max-t` 12 / 10 | 均 `max_t out of range`，VRAM 不足，保持 8 |
 | 2026-12-08 01:35 | fast-forward 合入 `merged-1205-sm75` 并部署 | 生产验证 110.9 / 4399 / 4797 |
+| 2026-12-08 02:14 | 生产 config 切全局 `--draft dflash2`（过夜试验） | 代码任务 196.8 tok/s；2K 116.4 / 32K 62.2 / 96K 57.9 |
