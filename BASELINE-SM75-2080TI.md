@@ -178,7 +178,26 @@ STRATA_PF_DM16=1
   两者不可直接比较。
 - **prefill 5000+** 本轮未复现，本机此配置实测最优 ~4898（96K）。该数字的原始条件待确认。
 
-### 7.3 chunk 实验
+### 7.4 草稿模型与接受率（`/metrics` 实测）
+
+**当前启用的是 MTP，不是 DFlash2**。日志明确指出：
+`Drafting: MTP (DFlash2 is for Qwen3.8-Flash-Next only)`。
+
+| 项 | 值 |
+|---|---|
+| 草稿模型 | `~/strata-models/mtp/qwen4-rt/`，Qwen4 单层 MTP 头，`dense.txt` 显示 Q8_0 2048×2048 + Q8_0 专家（256 experts / n_embd 2048 / n_ff 512），1.9 GiB（dense 1.1G + experts 816M） |
+| DFlash2 pack | `~/strata-models/dflash2/qwen4-dflash2-q8_0.pack`（515 MB，12-06）**存在但未启用** |
+| 投机参数 | `--spec 2`（每轮 2 步）、`--spec-min-p 0.6`、`--lookup-max-t 8`、`--coupled-draft`；engine 报告 `spec=8 / mtp_max=2 / lookup=3` |
+| 接受率（全局累计） | 218 / 271 = **80.4%** |
+| 接受率（代码任务，256 token） | 121 / 137 = **88.3%**，decode **132.4 tok/s** |
+| 接受率（通用短文本 128 token） | 约 70–79% |
+| 接受率（96K prompt，仅 4 token） | 1/2（样本太小，无统计意义） |
+
+> 代码任务接受率明显高于通用文本，这就是「decode 160+」口径的来源方向。
+> DFlash2 若启用需绕过 `server.py` 的 Flash-Next 门控，且历史上有 FP16 MMA 破坏接受率
+> （63%→30%）的坑——本地 `05370699c` 已修，但当前并未启用，收益未兑现。
+
+### 7.5 chunk 实验
 
 `--prefill 16384` vs `12288`：96K prefill 4738 vs 4734，**无差别**，保持 12288。
 
