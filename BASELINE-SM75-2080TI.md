@@ -1,0 +1,261 @@
+# 2080Ti sm75 生产基线（2026-12-08）
+
+本文件是 **2×RTX 2080 Ti NVLink** 上 Strata q4_lite 引擎的权威基线记录。
+任何升级/回退/排障都以本文为准；每次变更在文末「变更日志」追加一条。
+
+> 分支：`merged-1205-sm75`　HEAD：`05370699c905ee428e8599cf117fbda83a566103`
+> 本文件随代码提交，重建源码时自动恢复。
+
+---
+
+## 一、硬件与模型
+
+| 项 | 值 |
+|---|---|
+| GPU | 2 × RTX 2080 Ti（sm_75 / Turing），NVLink 桥接 |
+| 引擎几何 | `q4_lite`，CUDA 13.0，`75-real` 单架构 |
+| 模型 | Qwen4-35B-A3B-abliterated，Unsloth `UD-Q4_K_XL`（40 层 trunk） |
+| 上下文 | `--max-context 131072`，`--kv int8`，`--kv-resident 65536` |
+| MTP | `--mtp qwen4-rt`，`--batch-mtp`，`--spec 2`，`--lookup-max-t 8` |
+| 双卡 | `--split-device 1`，`--layer-split 24`（运行时自动），`--pipeline-windows 2` |
+| 服务 | `strata.service`（systemd user），端口 8000，`Restart=always` |
+
+关键路径：
+- 引擎二进制：`~/projects/active/strata-2x2080ti-nvlink/build-q4lite/strata`
+- 运行配置：`~/.local/share/strata/install/strata-qwen4-abliterated-4x256k.json`
+- 启动脚本：`~/.local/share/strata/start-qwen4-1m.sh`
+- 环境变量：`~/.local/share/strata/env.extra`
+- 服务 drop-in：`~/.config/systemd/user/strata.service.d/20-qwen4.conf`
+
+---
+
+## 二、分支拓扑
+
+```
+merged-1205-sm75 (05370699c)  ← 生产
+├── 627ba26f6  merge: 上游 12-05 main (209be8e61)
+│   └── 14 个本地提交（见下）
+└── DFlash2 四连: 4d9c17039 → 94815cb48 → 05370699c
+                                (ccf2c5515 为 DFlash2 port 起点)
+```
+
+参考分支：
+- `perf/stage-copy-parallel-4002` @ `627ba26f6` — 合并上游前的本地最优基线（**不含上游 12-05**）
+- `align-official-20261207` @ `26fbc96cd` — 仅上游对齐，**缺本地 perf 移植，不要用**
+- `pr-8211` — 社区整合包（未合入），仅供 cherry-pick 取用
+
+---
+
+## 三、14 个本地提交明细
+
+按首次提交时间排序（非拓扑序）：
+
+| 提交 | 日期 | 作用 | 来源 PR |
+|---|---|---|---|
+| `3618857ba` | 11-28 | x1 第二卡专家拷贝经 GPU0 中转 | 本地 |
+| `cdcf11d8b` | 12-05 | sm_80+/256-expert MoE batch 移植到 sm75 | #7996 |
+| `f6ac4f175` | 11-24 | `STRATA_GDN_TC=2` sm75 张量核 GDN scan | #4876 |
+| `947e26a89` | 12-05 | q4_lite 子 warp 专家内核（XB=64） | #7993 |
+| `66fe4ccd8` | 12-05 | Q5_K/Q6_K down 融合内核 + sm75 WW=2 | #7987 |
+| `21900a33e` | 12-05 | FP16 down 输出 `STRATA_PF_DM16=1` | #7992 |
+| `708e5779c` | 12-05 | sm75 kqd16（WW=2 DM16）Q5_K/Q6_K | 本地 |
+| `1b8c4f25c` | 12-05 | `t75_pair_ok` 放行 Q5_K/Q6_K down | 本地修正 |
+| `ad6f8d1a4` | 12-06 | 分阶段 KV 缓存捕获 `STRATA_STAGE_COPY_PARALLEL` | #4002 |
+| `627ba26f6` | 12-08 | **合并上游 12-05**（Control 0.1.75.2 / engine 0.1.75.1） | merge |
+| `ccf2c5515` | 12-05 | DFlash2 Qwen4-35B-A3B 支持 | #7927 |
+| `4d9c17039` | 12-06 | DFlash2 sm75 FP16 TC attention（m16n8k8 两步） | 本地 |
+| `94815cb48` | 12-06 | revert：FP16 MMA 破坏接受率（63%→30%） | 本地 |
+| `05370699c` | 12-06 | DFlash2 sm75 FP16 m16n8k8（draft 2.85→2.67ms，+0.7%） | 本地 |
+
+> `4d9c17039 → 94815cb48 → 05370699c` 是「做-回退-重做」链，**必须按序三连 cherry-pick**。
+
+---
+
+## 四、与上游的关系（2026-12-08 核查）
+
+- 上游 `Niko1221/Strata` `origin/main` = **`209be8e61`（12-05 22:12）**，**零新增提交**。
+- 我们的 merge 第二父即该提交，**上游层面已是最新**。
+- 8 个移植来源 PR **全部未合入 main**，必须长期保留本地分支：
+
+| PR | 状态 |
+|---|---|
+| #7996 / #7987 | closed，未合入 |
+| #7992 / #7993 / #4002 / #7927 / #6131 / #6001 | open |
+
+---
+
+## 五、构建
+
+```bash
+cd ~/projects/active/strata-2x2080ti-nvlink
+# 首次或换分支后
+cmake -S engine -B build-q4lite \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=75-real \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_ENABLE_HIP=OFF -DSTRATA_ENABLE_SYCL=OFF \
+  -DSTRATA_GEOMETRY=q4_lite -DSTRATA_NATIVE_EXPERTS=ON \
+  -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON
+# 日常重建
+cmake --build build-q4lite -j 20
+```
+
+产物 ~57 MB（`57176184` B）。已在 `merged-1205-sm75` 上验证增量重建通过。
+
+---
+
+## 六、运行时配置
+
+### 6.1 引擎启动参数（config 中的 `args`，摘关键）
+
+```
+--pack ~/strata-models/packs/qwen4-35b-a3b-abliterated-ud-q4_k_xl
+--mmap-experts --native …/trunk40-ud-q4_k_xl.gguf
+--native-dense-gguf …/trunk40-ud-q4_k_xl.gguf
+--ple-gguf …/UD-Q4_K_XL/…-00002-of-00002.gguf
+--expert-profile …/data/expert-profile-40x256.bin
+--expert-cache auto --split-device 1 --trim-stage-weights
+--spec-min-p 0.6 --mtp ~/strata-models/mtp/qwen4-rt --batch-mtp
+--spec 2 --lookup-max-t 8
+--max-context 131072 --kv int8 --kv-resident 65536
+--pool-workers 15 --vram-reserve-mib 300
+--prefill 12288 --batch-groups 2 --pipeline-windows 2
+--adapt-async 1 --adapt-min-gain 5.0 --aux-cpus auto
+--conversation-cache-mib 12288 --conversation-cache-slots 16
+--conversation-cache-min-free-mib 2048 --conversation-cache-min-tokens 2000
+--conversation-cache-park-gain 4096 --conversation-cache-rewind-keep 4096
+--prompt-cache 6 --prompt-cache-spread --coupled-draft
+```
+
+> `--vision --layer-split 24 --batch 4 --expert-profile-save *` 由 `serve/server.py`
+> 与 profile 在启动时按配置自动补入，不写死在 config。
+
+### 6.2 环境变量（`env.extra` 生效项）
+
+```
+GGML_CUDA_P2P=1              STRATA_SPLIT_OWN_BUFFERS=1   STRATA_SM75_PERF=1
+STRATA_X1_BYPASS=1           STRATA_NVLINK_STAGE=1        STRATA_EXPDEC=1
+STRATA_GRAPH_PRIO=1          STRATA_EXPDEC_MINB=4         STRATA_SELECT_SIMT=1
+STRATA_QSA_ROWS=1            STRATA_BF16_TC=1             STRATA_EXP_MODE=8
+STRATA_SM70_TABLE=1          STRATA_IO_PF_GATE=1          STRATA_COLD_OVERLAP=4
+STRATA_SPLIT_MTP_BATCH=1     STRATA_P2P_HANDOFF=1         STRATA_MMQ_TIER_SORT=1
+STRATA_MTP_CACHE_ROOM=1      STRATA_PIPED_MTP=1           STRATA_BATCH_SELF_COMMIT=0
+STRATA_SPLIT_SMALL_OWN=512   STRATA_PREFILL_AUTO_MAX=16384
+STRATA_HC_Q8=0               STRATA_PIPELINE_HIT_MIN=0.15 STRATA_PREFIX_AUTO=256
+STRATA_PIPELINE_LAZY_CHAIN=1 STRATA_PIPELINE_SWITCH=…/switch/pl.switch
+STRATA_PIPELINE_LOOKUP_RUN=1
+STRATA_PF_W16_CACHE_MIB=6144 STRATA_PF_FUSED_SM75=1      STRATA_PF_FUSED_KQ=1
+STRATA_PF_DM16=1
+（另有 STRATA_SPLIT_TIMING / DRAFT_TIMING / DECODE_TIMING / PIPELINE_DEBUG 诊断项常开）
+```
+
+---
+
+## 七、性能基线（2026-12-08 实测）
+
+### 7.1 各构建对比
+
+固定 prompt、串行单请求、请求间冷却 18s，2 次取中位：
+
+| 构建 | 2K decode | 32K prefill | 96K prefill | 96K decode |
+|---|---|---|---|---|
+| 升级前生产（`strata.bin.before-7382-20261206-204346`） | 111.1 | 4409 | 4845 | 43.4 |
+| `perf/stage-copy-parallel-4002`（合并前基线） | 112.2 | 4424 | 4839 | 48.1 |
+| `align-official` + 5 提交（错误路线） | 109.9 | 3402 | 3787 | 24.2 |
+| **`merged-1205-sm75`（现生产）** | **113.4** | **4403** | **4825–4898** | **86.1（中位）** |
+
+### 7.2 口径说明
+
+- **96K decode 抖动大**（64.5 / 86.1 / 94.9 三连测），受专家缓存出槽与内存压力影响，
+  **单次结果不可作为结论**；prefill 稳定（±2%）。
+- **decode 160+** 是编程任务口径（格式重复率高、MTP 接受率高），通用文本约 113；
+  两者不可直接比较。
+- **prefill 5000+** 本轮未复现，本机此配置实测最优 ~4898（96K）。该数字的原始条件待确认。
+
+### 7.3 chunk 实验
+
+`--prefill 16384` vs `12288`：96K prefill 4738 vs 4734，**无差别**，保持 12288。
+
+---
+
+## 八、已验证的开关结论
+
+| 开关 | 结论 |
+|---|---|
+| `STRATA_PF_FUSED_KQD=1` | **sm75 变慢 ~4%**（14.3K prefill 5.55→5.76s），保持默认关闭 |
+| `--prefill 16384` | 无收益，保持 12288 |
+| `STRATA_PF_FUSED_SM75/KQ` | 必需，Turing 走融合内核的前提 |
+| `STRATA_PF_DM16` | 必需，#7992 的 FP16 down 输出 |
+| PR #8306 zero-borrow | 需 `!multi_gpu`，`--split-device 1` 不触发，**不适用** |
+| PR #8159 HC_BF16TC | 需 BF16 Tensor Core，sm75 无，**不适用** |
+
+---
+
+## 九、合并上游 12-05 的冲突处理（3 文件 9 处）
+
+原则：**保留 Turing/sm75 专用路径，同时接收上游新结构**。
+
+| 文件 | 处理 |
+|---|---|
+| `engine/src/kernels/cuda/iq_kernels.cu` | 保留本地超集：NT=512 子 warp、`TD==40 && n_items==16`；上游限定 `NT == 256`，此处放宽 |
+| `engine/src/prefill/kernels.cu` | 保留 sm75 单缓冲 GDN TC scan（`kTcScanSmemOne`），并接收上游 4-tile split scan |
+| `engine/src/prefill/moe_fused_iq.cu` | 采用上游字段名（`occ_kqd5/6`、`kqd4`），**去掉上游 `!d.t75` 门控**，保留 sm75 WW=2 Q5_K/Q6_K down 与 #7992 DM16（`kqd16`） |
+
+---
+
+## 十、回退
+
+### 10.1 二进制回退（最快）
+
+```bash
+systemctl --user stop strata
+cp ~/backups/strata/strata.before-merged-20261208-003034 \
+   ~/projects/active/strata-2x2080ti-nvlink/build-q4lite/strata
+systemctl --user start strata
+```
+
+其他历史二进制：`~/backups/strata/strata.bin.before-*`、`~/backups/strata/strata-q4lite-pre-*/`
+
+### 10.2 源码回退
+
+```bash
+git switch perf/stage-copy-parallel-4002   # 本地最优基线（不含上游 12-05）
+git switch align-official-20261207         # 仅上游对齐
+git switch merged-1205-sm75                # 返回生产
+```
+
+---
+
+## 十一、后续待办
+
+### 11.1 精选 cherry-pick（来自社区 #8211，未合入）
+
+仅挑对 sm75 有益、文件相对独立的 4 个，**不引入 sm_120/Blackwell 内容**：
+
+| 提交 | 内容 |
+|---|---|
+| `3e61baf01` | sm_75/86/89/121 多架构审计修复 |
+| `7382acda8` | DFlash2 deferred tap span 修复（#7929） |
+| `476a5cc69` | DFlash2 `--lookup-max-t 12/16` |
+| `f4e47123d` | DFlash2 `--prefill-head-alias` |
+
+注意：#8211 与我们 DFlash2 本地 port 有 11 个文件冲突（6 个 dflash2 本体），
+必须逐个取舍；`611136934` = 已应用的 #8467，跳过。
+
+### 11.2 其他
+
+- #8341（sm_86 包）：KV_LEND、wide window 9..16，需逐个验证 sm75 适用性。
+- #7709（HC_FAST，draft）：作者要 sm75 数据才继续，可回帖提供本机测数。
+- 确认用户记忆的「prefill 5000+ / decode 160+」原始条件。
+
+---
+
+## 十二、变更日志
+
+| 日期 | 变更 | 结果 |
+|---|---|---|
+| 2026-12-08 00:30 | 建立 `merged-1205-sm75`：perf 基线 + 上游 12-05 | 96K prefill 4849 |
+| 2026-12-08 00:33 | 叠加 DFlash2 四提交 | 96K decode 中位 86.1，prefill 持平 |
+| 2026-12-08 00:36 | 部署到生产 `strata.service` | 验证正常 |
+| 2026-12-08 00:49 | 主仓库 `build-q4lite` 增量重建验证 | exit=0，产物一致 |
+| 2026-12-08 | 建立本基线文档 | — |
