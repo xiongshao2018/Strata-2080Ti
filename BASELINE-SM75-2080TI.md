@@ -215,6 +215,26 @@ STRATA_PF_DM16=1
 生产已恢复为 MTP（配置未改动）；临时 config 存于
 `/tmp/opencode/config-df2.json`、`/tmp/opencode/start-df2.sh`。
 
+### 7.4.2 `--draft auto` 双 drafter 模式：**本机不可用**
+
+`--draft auto --draft-rule learn` 想按每类请求的 tok/s 自动选 drafter，但引擎源码
+（`generate.cpp:8674`）明确拒绝：
+
+```cpp
+o.draft_auto && (!split_devs.empty() || o.batch > 0)
+  ? "--draft auto (both drafters) is for one card and one request at a time;
+     --draft dflash2 runs on a layer split"
+```
+
+本机同时踩中两条：`--split-device 1`（双卡 layer split）+ `--batch 4`。
+实测：patch `server-auto-test.py` 绕过 `drafting.apply` 后引擎确实以 `--draft auto`
+启动，但 `use_df2=false`，`learn` 全程只走 MTP（offer 51/103 是 MTP 的窄窗口），
+DF2 的 200 tok/s 从未出现。已删除临时补丁、恢复生产。
+
+**结论**：本机双卡配置下 `--draft auto` 无法启用 DFlash2，请求级 `draft=df2` 也无效。
+若要用 DF2 的 200 tok/s，只能**全局** `--draft dflash2`（付出长上下文退化），
+或另起一个禁用 `--pipeline-windows`/`--batch` 的单卡实例。
+
 > DFlash2 若启用需绕过 `server.py` 的 Flash-Next 门控，且历史上有 FP16 MMA 破坏接受率
 > （63%→30%）的坑——本地 `05370699c` 已修，启用后接受率 81% 证明修复有效。
 
