@@ -194,8 +194,29 @@ STRATA_PF_DM16=1
 | 接受率（96K prompt，仅 4 token） | 1/2（样本太小，无统计意义） |
 
 > 代码任务接受率明显高于通用文本，这就是「decode 160+」口径的来源方向。
+
+### 7.4.1 DFlash2 启用 A/B（临时 config，未经生产部署）
+
+用 `split_engine_note` 绕过 `drafting.apply` 的 Flash-Next 门控，临时以
+`--draft dflash2 --draft-model qwen4-dflash2-q8_0.pack --draft-tap block-input
+--draft-fallback none --spec 6 --draft-conf 0.35` 启动（`/metrics` 确认 `drafting: dflash2`）：
+
+| 场景 | MTP（基线） | DFlash2 | 结论 |
+|---|---|---|---|
+| **代码任务 256 token** | 132.4 tok/s，接受率 88.3%（121/137） | **199.9–204.7 tok/s**，接受率 80.5–81.1%（202–249 offered） | **+51%**，输出与 MTP **逐字一致**（1161 字符全同） |
+| 通用短文本 128 token | 110.9 tok/s，接受率 70–79% | 103.6–114.4 tok/s，接受率 42.7–59.4% | 基本持平 |
+| 96K 长 prompt | 24 tok/s，`offered=2` | 15.3 tok/s，`offered=0` | **退化**：drafter 不工作且更慢 |
+| 32K prompt | 79 tok/s，`offered=2` | 53.7 tok/s，`offered=0` | 退化 |
+
+**结论**：DFlash2 对结构化代码任务收益极大（达到并超过 160+），但对长上下文退化且
+`offered=0`。**不宜全局启用**；正确做法是 `--draft auto`（双 drafter 常驻）并在请求级
+用 `draft=mtp|dflash2` 按场景选择——引擎 help 支持该模式，尚未验证。
+
+生产已恢复为 MTP（配置未改动）；临时 config 存于
+`/tmp/opencode/config-df2.json`、`/tmp/opencode/start-df2.sh`。
+
 > DFlash2 若启用需绕过 `server.py` 的 Flash-Next 门控，且历史上有 FP16 MMA 破坏接受率
-> （63%→30%）的坑——本地 `05370699c` 已修，但当前并未启用，收益未兑现。
+> （63%→30%）的坑——本地 `05370699c` 已修，启用后接受率 81% 证明修复有效。
 
 ### 7.5 chunk 实验
 
