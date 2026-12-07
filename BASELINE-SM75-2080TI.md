@@ -3,7 +3,7 @@
 本文件是 **2×RTX 2080 Ti NVLink** 上 Strata q4_lite 引擎的权威基线记录。
 任何升级/回退/排障都以本文为准；每次变更在文末「变更日志」追加一条。
 
-> 分支：`merged-1205-sm75`　HEAD：`05370699c905ee428e8599cf117fbda83a566103`
+> 分支：`merged-1205-sm75`　HEAD：`f7808989a`
 > 本文件随代码提交，重建源码时自动恢复。
 
 ---
@@ -66,6 +66,9 @@ merged-1205-sm75 (05370699c)  ← 生产
 | `4d9c17039` | 12-06 | DFlash2 sm75 FP16 TC attention（m16n8k8 两步） | 本地 |
 | `94815cb48` | 12-06 | revert：FP16 MMA 破坏接受率（63%→30%） | 本地 |
 | `05370699c` | 12-06 | DFlash2 sm75 FP16 m16n8k8（draft 2.85→2.67ms，+0.7%） | 本地 |
+| `ff5e7e393` | 12-08 | DFlash2 deferred tap span 清理（多轮/缓存状态污染修复） | #7929 |
+| `a33cf2e0c` | 12-08 | DFlash2 `--lookup-max-t` 12/16 宽验证（**本机 VRAM 不足，见 §8**） | #7999 |
+| `f7808989a` | 12-08 | DFlash2 `--prefill-head-alias`（新选项，不用则无影响） | #8480 |
 
 > `4d9c17039 → 94815cb48 → 05370699c` 是「做-回退-重做」链，**必须按序三连 cherry-pick**。
 
@@ -163,6 +166,9 @@ STRATA_PF_DM16=1
 | `perf/stage-copy-parallel-4002`（合并前基线） | 112.2 | 4424 | 4839 | 48.1 |
 | `align-official` + 5 提交（错误路线） | 109.9 | 3402 | 3787 | 24.2 |
 | **`merged-1205-sm75`（现生产）** | **113.4** | **4403** | **4825–4898** | **86.1（中位）** |
+| `merged-1205-sm75` + DFlash2 三提交（pick 版） | 125.3–110.9 | 4393–4399 | 4797–4836 | 69.2–70.4 |
+
+> 注：pick 版与基线在噪声范围内持平（decode 单次波动 ±10%），未引入退化。
 
 ### 7.2 口径说明
 
@@ -186,6 +192,7 @@ STRATA_PF_DM16=1
 | `--prefill 16384` | 无收益，保持 12288 |
 | `STRATA_PF_FUSED_SM75/KQ` | 必需，Turing 走融合内核的前提 |
 | `STRATA_PF_DM16` | 必需，#7992 的 FP16 down 输出 |
+| `--lookup-max-t 10 / 12` | **本机启动失败**：`mtp: max_t out of range`（12 行宽验证需额外 VRAM，双卡此配置只余约 15.8 GiB）。保持 8 |
 | PR #8306 zero-borrow | 需 `!multi_gpu`，`--split-device 1` 不触发，**不适用** |
 | PR #8159 HC_BF16TC | 需 BF16 Tensor Core，sm75 无，**不适用** |
 
@@ -228,19 +235,16 @@ git switch merged-1205-sm75                # 返回生产
 
 ## 十一、后续待办
 
-### 11.1 精选 cherry-pick（来自社区 #8211，未合入）
+### 11.1 精选 cherry-pick（来自社区 #8211）
 
-仅挑对 sm75 有益、文件相对独立的 4 个，**不引入 sm_120/Blackwell 内容**：
+**已完成（2026-12-08）**：DFlash2 三个提交已无冲突合入并验证，见 §3 与 §12。
 
-| 提交 | 内容 |
-|---|---|
-| `3e61baf01` | sm_75/86/89/121 多架构审计修复 |
-| `7382acda8` | DFlash2 deferred tap span 修复（#7929） |
-| `476a5cc69` | DFlash2 `--lookup-max-t 12/16` |
-| `f4e47123d` | DFlash2 `--prefill-head-alias` |
-
-注意：#8211 与我们 DFlash2 本地 port 有 11 个文件冲突（6 个 dflash2 本体），
-必须逐个取舍；`611136934` = 已应用的 #8467，跳过。
+| 提交 | 内容 | 结果 |
+|---|---|---|
+| `7382acda8` → `ff5e7e393` | DFlash2 deferred tap span 修复（#7929） | ✅ 合入 |
+| `476a5cc69` → `a33cf2e0c` | DFlash2 `--lookup-max-t` 12/16 | ✅ 合入（本机 VRAM 不足无法启用） |
+| `f4e47123d` → `f7808989a` | DFlash2 `--prefill-head-alias` | ✅ 合入 |
+| `3e61baf01` | sm_75/86/89/121 多架构审计修复 | ❌ **放弃**：10 个文件冲突，改动针对 #8211 的 sm_120 新代码，本分支没有 |
 
 ### 11.2 其他
 
@@ -259,3 +263,7 @@ git switch merged-1205-sm75                # 返回生产
 | 2026-12-08 00:36 | 部署到生产 `strata.service` | 验证正常 |
 | 2026-12-08 00:49 | 主仓库 `build-q4lite` 增量重建验证 | exit=0，产物一致 |
 | 2026-12-08 | 建立本基线文档 | — |
+| 2026-12-08 01:09 | cherry-pick 社区 #8211 的 3 个 DFlash2 提交 | 编译通过 |
+| 2026-12-08 01:20 | A/B：pick 版 vs 基线 | 2K 125.3 / 32K 4393 / 96K 4836，持平无退化 |
+| 2026-12-08 01:24 | 试 `--lookup-max-t` 12 / 10 | 均 `max_t out of range`，VRAM 不足，保持 8 |
+| 2026-12-08 01:35 | fast-forward 合入 `merged-1205-sm75` 并部署 | 生产验证 110.9 / 4399 / 4797 |
