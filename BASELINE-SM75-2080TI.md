@@ -383,3 +383,36 @@ git switch merged-1205-sm75                # 返回生产
 | 2026-12-08 01:35 | fast-forward 合入 `merged-1205-sm75` 并部署 | 生产验证 110.9 / 4399 / 4797 |
 | 2026-12-08 02:14 | 生产 config 切全局 `--draft dflash2`（过夜试验） | 代码任务 196.8 tok/s；2K 116.4 / 32K 62.2 / 96K 57.9 |
 | 2026-12-08 09:12 | 过夜试验失败（并发下 drafter 停摆）→ 回退 MTP | 1489 请求，末尾 12 个全 `offered=0`；`drafting: mtp` 已恢复 |
+---
+
+## 十三、ds-bot part 自动切换排查（2026-12-08）
+
+### 现象
+Bot 会话 "Noted. I have my handoff note and carry on from here."（18 token）反复出现，
+part 号累积到 4/17/29/82/165/201/290/318，旧 part 长到阈值就切新 part。
+
+### 结论：不是压缩失效，也不是引擎问题
+- 该句是 **ds-bot 写死的常量** `HANDOFF_ACK`（`constants.js:45`），由 `parts.js:5470`
+  的 `llm/stream` 钩子在"新 part 只有裸 handoff、无真实工作"时**直接合成返回**，
+  **根本没调用模型**。引擎日志里搜不到它。
+- 切 part 是 ds-bot 自己的 `checkContext`（`parts.js:5228`），与压缩插件是两套机制。
+- 压缩插件 `dsh-compaction-policy`（0.9/24576）在 DSH 设置文档里（不在 cordis.patch.yml），
+  正常工作，但 ds-bot 的 check line 更早触发，压缩永远轮不到。
+- 新 part 上下文仅 16K/131K（12%），`compactions: 0` —— 压缩没参与。
+
+### 阈值计算（strata/qwen4, window=131072, maxTokens=32768）
+- usable = 131072 − 32768 = 98304
+- 原 check line = 98304 × 0.8 = **78643**（约 60% 窗口就切）
+- hard line = 98304 × 0.95 = 93389
+- `AUTO_SWITCH_RESUME_LIMIT=3` 只拦 midTurn（step>1/carried），idle 触发绕过。
+
+### 已改（待重启生效）
+`~/.dsh/profiles/web/cordis.patch.yml` 的 `bot` 条目加 `checkRatio: 0.88`
+→ check line 78643 → **86508**，延后约 8K；hard line 不变。
+- 备份：`~/backups/dsh/cordis.patch.yml.before-checkratio-20261208-095136`
+- YAML 解析通过（15 条目），diff 只加 4 行
+- **需重启 dsh-web 才生效**（plugin config 启动时读取）。重启中断所有会话，时机由用户定。
+
+### 待观察
+重启后看新 part 的 `contextTimeline.requests[].total` 是否爬到 ~86K 才切（而非 ~78K），
+以及 part 号增长是否放缓。
