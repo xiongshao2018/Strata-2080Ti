@@ -3,11 +3,12 @@
 本文件是 **2×RTX 2080 Ti NVLink** 上 Strata q4_lite 引擎的权威基线记录。
 任何升级/回退/排障都以本文为准；每次变更在文末「变更日志」追加一条。
 
-> 分支：`merged-1205-sm75`　HEAD：`68f7409a8`
-> 本文件随代码提交，重建源码时自动恢复。
+> 分支：`upgrade-v029-nvlink`　HEAD：`1d88451d6`（merge `a0cb4c00f`，上游 `v0.2.29`）
+> 生产二进制：`~/projects/active/strata-2x2080ti-nvlink/build-q4lite/strata`
+> 可重建源码：`~/projects/active/strata-v029-sm75`（本文件随该分支提交）
 
-> **当前生产状态（2026-12-08 09:12 起）**：已回退到 **MTP**（全局 DF2 过夜试验失败）。
-> 试验结论见 §7.4.3。二进制始终是同一个 `merged-1205-sm75` 构建。
+> **当前生产状态（2026-12-08 17:52 起）**：上游 **v0.2.29**（engine 0.1.77）+ 本地 sm75/NVLink
+> 补丁已上线，草稿仍为 **MTP**（旧 `qwen4-rt` runtime）。升级细节与 A/B 见 §19。
 
 ---
 
@@ -529,11 +530,11 @@ part 号累积到 4/17/29/82/165/201/290/318，旧 part 长到阈值就切新 pa
 
 | 项 | 值 |
 |---|---|
-| 升级分支 | `upgrade-v029-nvlink`（worktree `~/tmp/strata-v029-merge`） |
+| 升级分支 | `upgrade-v029-nvlink`（worktree `~/projects/active/strata-v029-sm75`） |
 | merge 提交 | `a0cb4c00f`，第二父 `3f72fa282` = 上游 `v0.2.29` |
 | 基线父提交 | `1ba518e8b`（`eval-mtp1207-official`） |
-| 构建目录 | `~/tmp/strata-v029-merge/build-v029-sm75` |
-| 产物 | `strata` 62,490,840 B，sha256 `fde7fb1f…070a22` |
+| 构建目录 | `~/projects/active/strata-v029-sm75/build-v029-sm75` |
+| 产物 | `strata` 62,490,840 B，sha256 `8e2ad53d…4b8477` |
 | 引擎版本 | `strata 0.1.77`（`session is up (engine 0.1.77)`） |
 
 构建参数与 §5 完全一致（`75-real`、q4_lite、CUDA 13.0）。
@@ -563,6 +564,8 @@ PR `#8737` **未合入**（§18.2.3 真实任务负收益）。
 ### 19.3 上线验证
 
 - 17:52:52 停 `strata.service` → 换 `build-q4lite/strata` → 启动；40s 后 `/v1/models` 200。
+- 18:02 用持久路径 `~/projects/active/strata-v029-sm75` 重建（同尺寸，路径嵌入导致哈希不同），
+  再次切换并冒烟通过；生产二进制 sha256 `8e2ad53d…4b8477`。
 - 冒烟：`temperature 0` 要求输出 `{"a":1,"b":[2,3],"c":"ok"}`，**逐字一致**；28 token / 0.49s。
 - 日志：`session is up (engine 0.1.77)`，`verify: captured the 8-token window … no error`。
 - 4 并发 32768-token 压测（`strata-bot-concurrency.py --bots 4 --prompt-tokens 32768`）：
@@ -597,5 +600,6 @@ systemctl --user start strata
 - 生产 config 仍指向旧 MTP runtime `~/strata-models/mtp/qwen4-rt`（§18.2.4 结论：新 1207 无净收益）。
 - DFlash2 的 sm75 FP16 路径保留但生产未启用（生产是 MTP）。
 - **主仓库 `~/projects/active/strata-2x2080ti-nvlink` 仍停在 `eval-mtp1207-official`**；
-  新代码在 worktree `~/tmp/strata-v029-merge` 的 `upgrade-v029-nvlink` 分支。
-  后续重建请在 worktree 的 `build-v029-sm75` 里做，或把主仓库切到该分支后重建，避免旧源码覆盖新二进制。
+  新代码在 worktree `~/projects/active/strata-v029-sm75` 的 `upgrade-v029-nvlink` 分支。
+  后续重建请在 `~/projects/active/strata-v029-sm75/build-v029-sm75` 里做，或把主仓库切到该分支后重建，
+  避免主仓库旧源码覆盖新二进制。
