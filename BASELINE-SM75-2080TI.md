@@ -445,3 +445,28 @@ part 号累积到 4/17/29/82/165/201/290/318，旧 part 长到阈值就切新 pa
   （源码自称流水线 4 流快 25-30%），得不偿失。
 - 引擎设计取舍：DF2 的 per-slot draft 与双卡流水线互斥，无法两全。
 - 实验脚本：`/tmp/opencode/conc_bench.py`、`start-df2batch.sh`。
+
+---
+
+## 十五、社区并发优化排查（2026-12-08）
+
+### 搜到的相关 PR/Issue（均未合入 main）
+| PR/Issue | 内容 | 结论 |
+|---|---|---|
+| #4121 | `STRATA_PIPED_MTP=N` 让流水线分组带 **MTP** draft | ✅ **已在我们引擎里**，MTP 并发基线 67.5 就是它 |
+| #3882 | DF2 上 serve solo stream | ❌ 明确说 batch slots 仍用 MTP，不支持并发 |
+| #5726 | `--batch-mtp-multistep` 并发多步 draft | ❌ 依赖 #5662 fixed-slot 重构（1800 行），与我们的 generate.cpp 有 8 处深层冲突；且只支持单卡 `--unified-slots`，双卡 layer-split 用不上 |
+| #8326 | `--kv-grow` + batch slots 共享 KV | ⚠️ 未合入，且作者实测"两流和串跑一样慢" |
+| #8693 | 8GB GPU 5 项小优化（AVX2 / PLE prefetch） | ⚠️ 部分只帮 DF2 solo，不帮并发 |
+| #8684 | sm_120/Blackwell 优化 | ❌ sm75 用不上 |
+
+### 结论
+**社区没有能直接提升双卡并发总吞吐的现成分支。**
+- DF2 在 pipelined groups 里 draft 没人做出来；流水线里的 draft 用的是 MTP。
+- 我们的 `STRATA_PIPED_MTP` 已经是社区 #4121 的成熟实现。
+- #5726 依赖的重构与我们分支冲突过大，强行合入等于重写 MTP slot 路径，风险极高。
+
+### 最终生产决策
+生产回退 **MTP**（`drafting: mtp`，`batch_slots: 4`），
+理由：真实负载下 DF2 多数请求 `offered=0`（需对话日志，跨 part/缓存淘汰会丢），
+而 serial 牺牲双卡流水线并行；社区也证明流水线 4 流比 serial 快 25-42%。
