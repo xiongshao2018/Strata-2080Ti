@@ -517,3 +517,85 @@ part 号累积到 4/17/29/82/165/201/290/318，旧 part 长到阈值就切新 pa
 - `parallel: 4`、无 draft 参数、`model_name: qwen4-35b-a3b-abliterated-4x128k`
 - `/metrics`: `drafting: mtp`, `spec: 8`, `batch_slots: 4` ✅
 - 冒烟：正常
+
+---
+
+## 十九、正式升级到 v0.2.29（2026-12-08 17:52 CST 上线）
+
+本节是 §18「评估」的落地结果：**生产已从 12-05 基线真正升级到上游 v0.2.29**，
+并保留全部本地 sm75/NVLink 补丁。§18.3 的生产锁定值由本节取代。
+
+### 19.1 源码与构建
+
+| 项 | 值 |
+|---|---|
+| 升级分支 | `upgrade-v029-nvlink`（worktree `~/tmp/strata-v029-merge`） |
+| merge 提交 | `a0cb4c00f`，第二父 `3f72fa282` = 上游 `v0.2.29` |
+| 基线父提交 | `1ba518e8b`（`eval-mtp1207-official`） |
+| 构建目录 | `~/tmp/strata-v029-merge/build-v029-sm75` |
+| 产物 | `strata` 62,490,840 B，sha256 `fde7fb1f…070a22` |
+| 引擎版本 | `strata 0.1.77`（`session is up (engine 0.1.77)`） |
+
+构建参数与 §5 完全一致（`75-real`、q4_lite、CUDA 13.0）。
+
+### 19.2 冲突处理（12 文件 / 42 处）
+
+原则：上游新增能力全收，本地 sm75/NVLink 语义不丢。
+
+| 文件 | 处理 |
+|---|---|
+| `engine/src/kernels/cuda/iq_kernels.cu` | 保留本地超集：子 warp 行去掉上游 `NT == 256` 门控、保留 `TD==40 && n_items==16`；接收上游 `NV16_SUB8` / `HALO_SUB512`；模板参数 `XB` 改名 `NITEMS` |
+| `engine/src/prefill/kernels.cu` | 保留本地 sm75 单缓冲 GDN-TC（`kTcScanSmemOne`、`ai==3`）；**删除上游只认 sm_80 的 `bin80_ok` 门控**（否则 sm75 上 TC 路径直接返回 NotSupported） |
+| `engine/src/prefill/gdn_tc.cuh` | 同时保留 `kTcScanSmemOne` 与上游 `kTcScan8cSmemSplit` |
+| `engine/src/kernels/cuda/qsa_prompt_attn.cu` | 先走上游 FP16 v3（sm80+、`k_pool`），再回落本地 sm75 int8 路径（`STRATA_QSA_WARP`） |
+| `engine/src/prefill/moe_fused_iq.cu` | 采用上游 `iq_down_format(WT)` 超集 |
+| `engine/src/kernels/cuda/dflash2.cu` | 采用上游 BF16 ring / tree / PDL 超集；保留本地 sm75 FP16 `m16n8k8` 路径（`f2bf16x2` 在 sm75 发 fp16）与 INT8 GEMM 的 `sm_80+` 门控 |
+| `engine/src/core/dflash2.cpp`、两个 dflash2 头文件 | 采用上游版本（BF16 ring、`void*` ring、wide verify、tree mode） |
+| `terminal/data/settings-register.json` | 采用上游元数据（line 647） |
+
+NVLink 相关代码路径核对：`STRATA_X1_BYPASS`（`x1_bypass.hpp` + `expert_cache.cpp`）、
+`STRATA_P2P_HANDOFF`（`generate.cpp`）、`STRATA_P2P_DECODE_SCATTER`（`verify.cpp`）均在。
+旧 `strata-0.2.16` 的 `set_handoff_peer` / `copy_peer` 已由上游 #6023 的 P2P handoff 取代，
+运行时开关仍是 `STRATA_P2P_HANDOFF=1`。
+
+PR `#8737` **未合入**（§18.2.3 真实任务负收益）。
+
+### 19.3 上线验证
+
+- 17:52:52 停 `strata.service` → 换 `build-q4lite/strata` → 启动；40s 后 `/v1/models` 200。
+- 冒烟：`temperature 0` 要求输出 `{"a":1,"b":[2,3],"c":"ok"}`，**逐字一致**；28 token / 0.49s。
+- 日志：`session is up (engine 0.1.77)`，`verify: captured the 8-token window … no error`。
+- 4 并发 32768-token 压测（`strata-bot-concurrency.py --bots 4 --prompt-tokens 32768`）：
+
+| 构建 | 墙钟 | TTFT p50 | TTFT p95 | 显存峰值 |
+|---|---:|---:|---:|---|
+| 12-03 旧引擎 `int8-b4-nopar` | 52.88s | 39.0s | 52.3s | — |
+| 12-03 旧引擎 `int8-p8-b4` | 55.09s | 40.4s | 54.1s | — |
+| **v0.2.29 + sm75/NVLink** | **41.97s** | **30.7s** | **41.0s** | 19.97 / 19.89 GB |
+
+同负载下墙钟约 **-21%**，TTFT p50 约 **-22%**。
+
+- 多步 agent 链路（4 任务 × 6 步，33K 材料，任务顺序执行）：
+  cold prefill 中位 7.86–7.93s、warm prefill 中位 0.95s、缓存命中 0.814，
+  与 §18.2.3 旧基线（7.9s / 1.07s / 0.813）持平或略好；单步生成 110–137 tok/s。
+
+### 19.4 回滚
+
+完整快照：`~/backups/strata/upgrade-v029-20261208-175237/`（含旧二进制、config、env、unit）。
+
+```bash
+systemctl --user stop strata
+cp ~/backups/strata/upgrade-v029-20261208-175237/strata.before-v029 \
+   ~/projects/active/strata-2x2080ti-nvlink/build-q4lite/strata
+systemctl --user start strata
+```
+
+源码回退：`git switch eval-mtp1207-official`（HEAD `1ba518e8b`）。
+
+### 19.5 注意
+
+- 生产 config 仍指向旧 MTP runtime `~/strata-models/mtp/qwen4-rt`（§18.2.4 结论：新 1207 无净收益）。
+- DFlash2 的 sm75 FP16 路径保留但生产未启用（生产是 MTP）。
+- **主仓库 `~/projects/active/strata-2x2080ti-nvlink` 仍停在 `eval-mtp1207-official`**；
+  新代码在 worktree `~/tmp/strata-v029-merge` 的 `upgrade-v029-nvlink` 分支。
+  后续重建请在 worktree 的 `build-v029-sm75` 里做，或把主仓库切到该分支后重建，避免旧源码覆盖新二进制。
