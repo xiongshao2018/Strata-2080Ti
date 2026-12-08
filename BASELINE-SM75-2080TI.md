@@ -470,3 +470,38 @@ part 号累积到 4/17/29/82/165/201/290/318，旧 part 长到阈值就切新 pa
 生产回退 **MTP**（`drafting: mtp`，`batch_slots: 4`），
 理由：真实负载下 DF2 多数请求 `offered=0`（需对话日志，跨 part/缓存淘汰会丢），
 而 serial 牺牲双卡流水线并行；社区也证明流水线 4 流比 serial 快 25-42%。
+
+---
+
+## 十六、单流 1M + DF2 试验配置（2026-12-08 11:23 起，跑一天验证）
+
+### 与前一次 DF2 试验的区别
+#14/#15 的 DF2 是 `--batch 4` serial（并发），本配置是**真单流**：
+- config 顶层 `parallel: 1`（关键！server.py 据此注入 --batch，不设就是 4）
+- args 里删掉 `--batch`/`--batch-groups`/`--batch-mtp`/`--pipeline-windows`/`--coupled-draft`
+
+### 关键参数
+| 项 | 值 | 说明 |
+|---|---|---|
+| model_name | `qwen4-35b-a3b-abliterated-1m` | 与 128K 区分 |
+| `--max-context` | 1048576（1M） | 模型训练上下文仅 262144，引擎警告位置外推风险 |
+| `--kv int8` + `--kv-resident 262144` | 256K 驻留 VRAM，其余流式 | 6.19 GiB pinned RAM |
+| `--spec 6` + `--draft dflash2` + block-input + fallback none | DF2 solo | 窗口 8 |
+| `--mtp` + identity vocab | DF2 需要它的 vocab 文件 | |
+| `--prefill 16384`, `--conversation-cache-mib 8192`, slots 4 | 单流资源 | |
+
+### 实测
+- 启动 20s 就绪，`/metrics`: `drafting: dflash2`, `batch_slots: None`（确认单流）
+- 短请求（有历史）：**188.5 tok/s**，接受率 100/132=76%
+- 长上下文（49.5K prompt）：引擎日志 prefill 4092 tok/s，DF2 `drafts accepted 279 of 474`（59%）
+- 冷启动 16-17s（PLE/专家缓存首次加载），预热后 <1s
+
+### 备份与回退
+- 切换前 config: `~/backups/strata/config.before-1m-df2-20261208-111219.json`
+- 回退：cp 该文件覆盖 config → `systemctl --user restart strata`
+
+### 待观察（跑一天）
+1. 1M 位置外推质量（引擎警告超训练上下文 262144，"can lose track"）
+2. 长对话 DF2 接受率是否维持 59%+
+3. pinned RAM 6.19 GiB 是否稳定，无 OOM
+4. 单流 188 tok/s 是否持续（vs MTP 单流 132）
