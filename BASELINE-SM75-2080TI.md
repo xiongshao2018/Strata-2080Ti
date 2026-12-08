@@ -416,3 +416,32 @@ part 号累积到 4/17/29/82/165/201/290/318，旧 part 长到阈值就切新 pa
 ### 待观察
 重启后看新 part 的 `contextTimeline.requests[].total` 是否爬到 ~86K 才切（而非 ~78K），
 以及 part 号增长是否放缓。
+
+---
+
+## 十四、多并发启用 DFlash2 的源码排查与实测（2026-12-08）
+
+### 源码里的开关（generate.cpp）
+- `STRATA_BATCH_DF2=1`（forced，8203 行）：让 `batch_df2_wanted=true`，
+  给每个 batch slot 一个 DF2 drafter（共享 pack，各自 23 MiB K/V ring）。
+- 第二道门（8233 行）：layer-split 且 `batch_groups>1 && !mtp_piped` 时关掉 draft。
+  过法：`--batch-groups 1`（serial）或 `STRATA_PIPED_MTP=1`（但那是 MTP draft，非 DF2）。
+- `STRATA_BATCH_DF2_DEFER=0`（17461 行）：每轮都 draft，不等 spare row。
+- `--draft auto`：源码硬拒双卡（`o.draft_auto && !split_devs.empty()`）。
+
+### 实测（同 prompt、带短历史让 DF2 有 log、temperature=0）
+| 并发 | MTP 总吞吐 | DF2 serial 总吞吐 |
+|---|---|---|
+| N=2 | 55.7 tok/s | 86.7 / 76.0 / 72.5（均值 ~78，**稳定赢 +40%**） |
+| N=4 | 67.5 tok/s | 98.0 / 64.3 / 58.7（均值 ~74，波动大，持平） |
+
+关键：DF2 **必须有对话历史**（`offered` 才能 >0）。无历史的冷请求 `offered=0`、
+接受率为 0、速度大幅落后（这是之前误判"DF2 并发慢"的原因）。引擎日志原话：
+`DFlash2: context rows not the drafter's to give ... it drafts poorly for the first rounds`。
+
+### 结论
+- **N≤2 并发**：DF2 serial 明显赢，可考虑按并发度分流。
+- **N≥4 并发**：DF2 serial 波动大、均值持平 MTP，且牺牲双卡流水线并行
+  （源码自称流水线 4 流快 25-30%），得不偿失。
+- 引擎设计取舍：DF2 的 per-slot draft 与双卡流水线互斥，无法两全。
+- 实验脚本：`/tmp/opencode/conc_bench.py`、`start-df2batch.sh`。
