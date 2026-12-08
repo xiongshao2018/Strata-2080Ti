@@ -568,15 +568,28 @@ PR `#8737` **未合入**（§18.2.3 真实任务负收益）。
   再次切换并冒烟通过；生产二进制 sha256 `8e2ad53d…4b8477`。
 - 冒烟：`temperature 0` 要求输出 `{"a":1,"b":[2,3],"c":"ok"}`，**逐字一致**；28 token / 0.49s。
 - 日志：`session is up (engine 0.1.77)`，`verify: captured the 8-token window … no error`。
-- 4 并发 32768-token 压测（`strata-bot-concurrency.py --bots 4 --prompt-tokens 32768`）：
+- **严格 A/B（同一批 prompt、同一 config、同一台机器，只换二进制）**：
+
+串行单请求 prefill（2 次取中位，`timings.prompt_ms`）：
+
+| 构建 | 32K（31.7K token） | 96K（97.1K token） |
+|---|---:|---:|
+| 旧 `merged-1205-sm75` | 4,180 tok/s | 4,745 tok/s |
+| **v0.2.29 + sm75/NVLink** | **3,996 tok/s** | **4,712 tok/s** |
+| 差异 | -4.4% | -0.7% |
+
+4 并发 × 32K（`strata-bot-concurrency.py --bots 4 --prompt-tokens 32768`）：
 
 | 构建 | 墙钟 | TTFT p50 | TTFT p95 | 显存峰值 |
 |---|---:|---:|---:|---|
-| 12-03 旧引擎 `int8-b4-nopar` | 52.88s | 39.0s | 52.3s | — |
-| 12-03 旧引擎 `int8-p8-b4` | 55.09s | 40.4s | 54.1s | — |
-| **v0.2.29 + sm75/NVLink** | **41.97s** | **30.7s** | **41.0s** | 19.97 / 19.89 GB |
+| 旧 `merged-1205-sm75` | 42.6s | 31.2s | 41.6s | 20.0 / 19.9 GB |
+| **v0.2.29 + sm75/NVLink** | 42.0s | 30.7s | 41.0s | 20.0 / 19.9 GB |
+| 差异 | -1.5% | -1.5% | -1.4% | 持平 |
 
-同负载下墙钟约 **-21%**，TTFT p50 约 **-22%**。
+结论：**v0.2.29 对 prefill 没有实质提升**，单请求 32K 约 -4%、96K 约 -1%（在 ±6% 的
+run-to-run 抖动内），4 并发基本持平。升级价值在版本对齐与上游能力，不在 prefill 性能。
+（§19.3 早期版本曾拿 12-03 的 `int8-b4-nopar` 52.9s 作对比，那是另一代 config/build，
+ 不能归因于 v0.2.29，已替换为本节严格 A/B 数据。）
 
 - 多步 agent 链路（4 任务 × 6 步，33K 材料，任务顺序执行）：
   cold prefill 中位 7.86–7.93s、warm prefill 中位 0.95s、缓存命中 0.814，
