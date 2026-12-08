@@ -6,9 +6,8 @@
 > 分支：`merged-1205-sm75`　HEAD：`68f7409a8`
 > 本文件随代码提交，重建源码时自动恢复。
 
-> **当前生产状态（2026-12-08 02:14 起）**：**全局 `--draft dflash2`**（过夜试验）。
-> 代码任务 ~197 tok/s（vs MTP 132）；通用短文本 ~116；32K/96K 长上下文 decode 退化到 ~62/58（vs MTP 79/24）。
-> 二进制与 MTP 模式**完全相同**，只改了 config 的 draft 参数。回退见 §10.3。
+> **当前生产状态（2026-12-08 09:12 起）**：已回退到 **MTP**（全局 DF2 过夜试验失败）。
+> 试验结论见 §7.4.3。二进制始终是同一个 `merged-1205-sm75` 构建。
 
 ---
 
@@ -239,6 +238,37 @@ DF2 的 200 tok/s 从未出现。已删除临时补丁、恢复生产。
 若要用 DF2 的 200 tok/s，只能**全局** `--draft dflash2`（付出长上下文退化），
 或另起一个禁用 `--pipeline-windows`/`--batch` 的单卡实例。
 
+### 7.4.3 全局 DF2 过夜试验（2026-12-08 02:14 → 09:12）：**失败，已回退**
+
+跑了约 7 小时、`totals` 记录 1489 请求 / 108 万输出 token。结果：
+
+- 全局接受率 59.5%（34 万 offered / 20 万 accepted），但**这是早期请求拉高的**。
+- **试验末尾最近 12 个请求全部 `offered=0`**：drafter 在并发任务下完全停摆。
+- 并发日志（多个 slot 同时 `answering`）速率只有 25–60 tok/s，与 MTP 并发无差别，
+  完全没有单请求时的 200 tok/s。
+
+**根因（源码 `generate.cpp:8196-8246`）**：
+
+```
+--draft dflash2 在 --batch 下用「每 slot 一个 drafter」（STRATA_BATCH_DF2）。
+但本机 --batch-groups 2（双卡 layer-split 默认流水线分组）时：
+  "a layer split with --batch pipelines the slots in groups by default and
+   the pipelined groups run no slot drafts"
+→ batch_df2_wanted=false，batch_mtp=false → 并发请求零 draft。
+```
+
+即：单请求时 DF2 solo drafter 生效（200 tok/s）；**并发时 drafter 被关掉**，
+只剩无 draft 的流水线窗口。整晚的真实负载全是并发，所以 DF2 **零收益**，
+且长上下文还有退化（96K 单请求从 24 → 15 tok/s）。
+
+**最终决定**：生产回退 MTP。DF2 的双赢（单请求快 + 并发也快）在本机做不到：
+- `--batch-groups 1` / `STRATA_BATCH_MTP_SERIAL=1` 可让并发走 serial 窗口带 draft，
+  但失去双卡流水线并行（源码自称 4 流快 25–30%），需实测才知道净收益。
+- 或另起单卡 DF2 专用实例给编程任务。
+
+> 试验期间 config 备份在 `~/backups/strata/config.before-df2global-20261208-021416.json`，
+> 已于 09:12 用其回退。
+
 > DFlash2 若启用需绕过 `server.py` 的 Flash-Next 门控，且历史上有 FP16 MMA 破坏接受率
 > （63%→30%）的坑——本地 `05370699c` 已修，启用后接受率 81% 证明修复有效。
 
@@ -352,3 +382,4 @@ git switch merged-1205-sm75                # 返回生产
 | 2026-12-08 01:24 | 试 `--lookup-max-t` 12 / 10 | 均 `max_t out of range`，VRAM 不足，保持 8 |
 | 2026-12-08 01:35 | fast-forward 合入 `merged-1205-sm75` 并部署 | 生产验证 110.9 / 4399 / 4797 |
 | 2026-12-08 02:14 | 生产 config 切全局 `--draft dflash2`（过夜试验） | 代码任务 196.8 tok/s；2K 116.4 / 32K 62.2 / 96K 57.9 |
+| 2026-12-08 09:12 | 过夜试验失败（并发下 drafter 停摆）→ 回退 MTP | 1489 请求，末尾 12 个全 `offered=0`；`drafting: mtp` 已恢复 |
