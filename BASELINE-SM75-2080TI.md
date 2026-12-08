@@ -505,3 +505,15 @@ part 号累积到 4/17/29/82/165/201/290/318，旧 part 长到阈值就切新 pa
 2. 长对话 DF2 接受率是否维持 59%+
 3. pinned RAM 6.19 GiB 是否稳定，无 OOM
 4. 单流 188 tok/s 是否持续（vs MTP 单流 132）
+
+---
+
+## 十七、最终生产配置（2026-12-08 11:30 起）
+
+用户决策：**回退到 4 并发 MTP**。理由：真实任务以单流为主时 DF2 单流未带来净收益，
+而 MTP 4 并发稳态总吞吐 67.5 tok/s 更稳（DF2 4 并发波动 59–98）。
+
+- config: `config.before-df2global-20261208-021416.json` 覆盖回去
+- `parallel: 4`、无 draft 参数、`model_name: qwen4-35b-a3b-abliterated-4x128k`
+- `/metrics`: `drafting: mtp`, `spec: 8`, `batch_slots: 4` ✅
+- 冒烟：正常
